@@ -137,6 +137,14 @@ def _summary(plan: ParseResult, raw: dict[str, Any], success: bool) -> str:
             f"目标 {raw.get('target')} → 实际 {raw.get('actual')}，"
             f"误差 {err.get('distance')} 单位（{err.get('pixels')} 像素）：{raw.get('verdict')}。"
         )
+    if plan.backend == "wall_width":
+        if not success:
+            return f"改墙厚失败：{raw.get('error') or '接口未通过校验'}。"
+        after = raw.get("after") or {}
+        if raw.get("changed") is False:
+            return f"墙厚已是 {after.get('TotalWidth', plan.params.get('thickness'))} mm，未修改。"
+        return (f"墙厚已改为总宽 {after.get('TotalWidth', '?')} mm"
+                f"（左 {after.get('LeftWidth', '?')} / 右 {after.get('RightWidth', '?')} mm，已读回校验）。")
     if plan.backend == "tianzheng_title":
         size = raw.get("size") or plan.params.get("size") or "A3"
         if not success:
@@ -244,6 +252,11 @@ def execute_plan(plan: ParseResult, auto_create_drawing: bool = True) -> dict[st
             "detail": plan.note,
             "hint": "如需手动调用，可使用 run_tianzheng_command 并配合 probe_command 观察结果。",
         }
+
+    if backend == "wall_width":
+        from . import wall_width
+
+        return wall_width.set_wall_width(str(params["handle"]), float(params["thickness"]))
 
     if backend == "probe_position":
         from . import tianzheng_runner
@@ -724,6 +737,10 @@ def execute(
             and not raw.get("success", raw.get("ok", True))
             and not _made_progress(raw)
             and (executor is None)
+            # A failed raw-property write may already have changed one side.
+            # Never repeat it automatically; the detailed rollback state is in
+            # the execution result and belongs to the caller to inspect.
+            and plan.backend != "wall_width"
             and os.environ.get("T20_RETRY_ON_FAILURE", "1").strip().lower()
             not in ("0", "false", "no", "off")
         ):

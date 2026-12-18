@@ -22,7 +22,7 @@ class ParamSpec:
     """One parameter the parser must extract from a Chinese instruction."""
 
     name: str
-    kind: str  # point | points | number | integer | text | path | choice
+    kind: str  # point | points | number | integer | text | path | choice | handle
     required: bool = True
     default: Any = None
     choices: tuple[str, ...] = ()      # for kind == "choice": Chinese token -> value
@@ -256,14 +256,26 @@ SPECS: tuple[CommandSpec, ...] = (
         ),
     ),
     CommandSpec(
-        key="wall_thickness_unsupported",
-        aliases=("改墙厚", "修改墙厚", "设置墙厚", "墙厚改为", "改外墙厚", "设置外墙厚", "TWallThick", "TExtThick"),
-        backend="unsupported",
+        key="wall_width",
+        aliases=("改墙厚", "修改墙厚", "设置墙厚", "墙厚改为", "墙厚设为", "墙厚设成",
+                 "墙厚调到", "改外墙厚", "设置外墙厚"),
+        backend="wall_width",
         modes=("modify",),
-        command="TWallThick",
-        verify_type=None,
-        example="（暂无）",
-        note="该功能太难实现，暂不提供。需要改墙厚请在天正界面里手动操作。",
+        command=None,  # raw COM, not a command-line macro
+        verify_type="TCH_WALL",
+        params=(
+            ParamSpec("handle", "handle", hint="请给出目标墙体句柄，例如：句柄 A1B2"),
+            ParamSpec("thickness", "number", hint="目标总墙厚（毫米），例如：墙厚改为 300",
+                      minimum=1, unit_hint="mm"),
+        ),
+        example="把句柄 A1B2 的墙厚改为 300",
+        note=(
+            "按反馈仅在 T30-Arch V1.0 Build241231 + AutoCAD 2024 的普通居中直墙上使用："
+            "运行时按名称探测 LeftWidth、RightWidth、TotalWidth；只改孤立居中墙，"
+            "左右各写一半，Regen 后读回三者并报告部分写入/回滚。偏心墙、弧墙、"
+            "V2.0+AutoCAD 2022 与存盘重开未实测。批量选墙可另行探测 TWallThick_C，"
+            "不走本自然语言分支。"
+        ),
     ),
     CommandSpec(
         key="annotate_elevation",

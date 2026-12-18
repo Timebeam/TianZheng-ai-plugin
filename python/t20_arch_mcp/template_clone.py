@@ -7,6 +7,13 @@
   把它当成"模板"，Copy 一份再 Move/Scale 到目标位置，全程不碰任何对话框。
 
 需要在图里先有一份模板（用户手动插一次，或用 clone_template_scan 找到现成的）。
+
+洞口回写边界（2026-12-18）：旧环境里单做 Copy/Move 只会移动门窗，目标墙不
+重新开洞；该结论不再外推。贡献者在 T30-Arch V1.0 Build241231 + AutoCAD 2024
+报告，对副本读取自身 Width 并原值 PUT、刷新后，目标墙 HoleArea 重新出现，
+源墙不变；_refresh_copied_opening 把这一路径接到普通门窗的复制流程里。
+本机真实天正探针只覆盖直墙宽度，未独立核实开洞、打印或其他版本；整面带洞墙
+仍建议把墙和附属门窗一次 COPY。
 """
 from __future__ import annotations
 
@@ -165,6 +172,62 @@ def clone_from_template(template_handle: str, targets: list[dict[str, Any]],
                 timeout=timeout)
 
 
+def _refresh_copied_opening(copy: Any, doc: Any) -> dict[str, Any]:
+    """T30 反馈路径：复制/移动后给副本回写它自己读到的 Width，促使重组洞口。
+
+    只在确认对象名含 OPENING 时尝试；旧版没有 Width 属性就如实标成不可用，
+    不假设写入成功，也不凭面积/包围盒推断原宽。
+    """
+    from .raw_com import get_property, put_property
+
+    report: dict[str, Any] = {"attempted": False, "verified": False}
+    name = str(getattr(copy, "ObjectName", ""))
+    if "OPENING" not in name.upper():
+        report["reason"] = "not_an_opening"
+        return report
+    got = get_property(copy, "Width")
+    if not got.get("ok"):
+        report["reason"] = "width_unavailable"
+        report["error"] = got.get("error")
+        return report
+    try:
+        width = float(got["value"])
+    except (TypeError, ValueError):
+        report["reason"] = "width_not_numeric"
+        report["raw_width"] = got.get("value")
+        return report
+    if not math.isfinite(width) or width <= 0:
+        report["reason"] = "width_not_positive"
+        report["raw_width"] = got.get("value")
+        return report
+
+    report.update({"attempted": True, "width": width, "dispid": got.get("dispid")})
+    put = put_property(copy, "Width", width, got.get("dispid"))
+    report["put_ok"] = bool(put.get("ok"))
+    if not put.get("ok"):
+        report["put_error"] = put.get("error")
+    regen_ok = True
+    try:
+        doc.Regen(1)
+    except Exception as exc:  # noqa: BLE001
+        regen_ok = False
+        report["regen_error"] = f"{type(exc).__name__}: {exc}"[:200]
+    after = get_property(copy, "Width")
+    report["regen_ok"] = regen_ok
+    report["readback_ok"] = bool(after.get("ok"))
+    if after.get("ok"):
+        try:
+            actual = float(after["value"])
+            report["readback_width"] = actual
+            report["verified"] = bool(report["put_ok"] and regen_ok and
+                                      abs(actual - width) <= 0.01)
+        except (TypeError, ValueError):
+            pass
+    if not report["verified"]:
+        report["reason"] = "write_or_readback_failed"
+    return report
+
+
 def _clone_impl(template_handle: str, targets: list[dict[str, Any]],
                 rotate_deg: float) -> dict[str, Any]:
     doc = _active_document()
@@ -198,6 +261,10 @@ def _clone_impl(template_handle: str, targets: list[dict[str, Any]],
 
     created: list[dict[str, Any]] = []
     errors: list[str] = []
+    clone_failed_count = 0
+    refresh_ok_count = 0
+    refresh_failed_count = 0
+    refresh_unavailable_count = 0
     for idx, tgt in enumerate(targets):
         try:
             cx = float(tgt["x"])
@@ -221,24 +288,88 @@ def _clone_impl(template_handle: str, targets: list[dict[str, Any]],
             # 实测证据：克隆后这个对象自己量出来的尺寸。包围盒可能含三维高度，
             # 所以只报原始数字，供调用方核对，不擅自换算成"宽度"。
             copy_box = _bbox(copy)
-            created.append({
+            entry = {
                 "handle": str(getattr(copy, "Handle", "")),
                 "at": [cx, cy],
                 "size": ([round(copy_box[2] - copy_box[0], 1),
                           round(copy_box[3] - copy_box[1], 1)] if copy_box else None),
-            })
+            }
+            # 只会对 OPENING 真正执行；普通直线、文字等模板的刷新状态为 not_applicable。
+            refresh = _refresh_copied_opening(copy, doc)
+            if refresh.get("attempted"):
+                entry["opening_refresh"] = refresh
+                if refresh.get("verified"):
+                    refresh_ok_count += 1
+                else:
+                    refresh_failed_count += 1
+                    errors.append(
+                        f"target {idx}: opening copied ({entry['handle']}) but Width refresh "
+                        f"was not verified: {refresh.get('put_error') or refresh.get('error') or refresh.get('reason')}"
+                    )
+            elif "OPENING" in str(getattr(copy, "ObjectName", "")).upper():
+                entry["opening_refresh"] = refresh
+                refresh_unavailable_count += 1
+                # 旧版的 Copy/Move 本来就可用；没有 Width 不等于复制失败，但此时
+                # 不能宣称已重组洞口，须保留失败状态供调用方判断。
+                errors.append(
+                    f"target {idx}: opening copied ({entry['handle']}); Width refresh unavailable "
+                    f"({refresh.get('reason')}: {refresh.get('error', '')})"
+                )
+            created.append(entry)
         except Exception as exc:  # noqa: BLE001
+            clone_failed_count += 1
             errors.append(f"target {idx}: {type(exc).__name__}: {exc}")
 
     return {
-        "ok": bool(created),
+        "ok": bool(created) and not errors,
         "template": template_handle,
         "template_size": [round(v, 1) for v in tsize],
         "created_count": len(created),
-        "failed_count": len(errors),
+        "failed_count": clone_failed_count,
+        "issue_count": len(errors),
+        "partial": bool(created) and bool(errors),
+        "opening_refresh": {
+            "verified": refresh_ok_count,
+            "failed": refresh_failed_count,
+            "unavailable": refresh_unavailable_count,
+        },
         "created": created,
         "errors": errors[:10],
     }
+
+
+def refresh_opening_width(handle: str, timeout: float = 120.0) -> dict[str, Any]:
+    """对已有（例如手工复制出来的）门窗，读取自身 Width 并原值回写，刷新洞面积。"""
+    return _com(_refresh_opening_handle_impl, str(handle), timeout=timeout)
+
+
+def _refresh_opening_handle_impl(handle: str) -> dict[str, Any]:
+    doc = _active_document()
+    if not is_owned_document(doc) and not allow_foreign_document():
+        raise AcadError("Refusing to modify a drawing this server did not create.")
+    wanted = str(handle).strip().upper()
+    target = None
+    for i in range(int(getattr(doc.ModelSpace, "Count", 0) or 0)):
+        try:
+            ent = doc.ModelSpace.Item(i)
+            if str(getattr(ent, "Handle", "")).upper() == wanted:
+                target = ent
+                break
+        except Exception:  # noqa: BLE001
+            continue
+    if target is None:
+        return {"ok": False, "handle": handle, "error": "模型空间里没找到这个句柄。"}
+    report = _refresh_copied_opening(target, doc)
+    report.update({"ok": bool(report.get("verified")), "handle": str(getattr(target, "Handle", handle)),
+                   "object_name": str(getattr(target, "ObjectName", "")),
+                   "mutated": bool(report.get("attempted")),
+                   "document": str(getattr(doc, "Name", ""))})
+    if not report["ok"] and not report.get("error"):
+        report["error"] = report.get("put_error") or report.get("regen_error") or (
+            "对象不是天正门窗" if report.get("reason") == "not_an_opening" else
+            "门窗没有可用的 Width 属性" if report.get("reason") == "width_unavailable" else
+            "Width 回写或回读校验失败")
+    return report
 
 
 def clone_walls_batch(template_handle: str, segments: list[dict[str, Any]],

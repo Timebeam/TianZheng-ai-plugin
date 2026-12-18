@@ -319,6 +319,7 @@ def _build_impl(spec: dict[str, Any], timeout: float) -> dict[str, Any]:
                 return result
 
             made, errs, width_plan = [], [], []
+            refresh_totals = {"verified": 0, "failed": 0, "unavailable": 0}
             for plan in resolved:
                 item = plan["item"]
                 try:
@@ -329,6 +330,8 @@ def _build_impl(spec: dict[str, Any], timeout: float) -> dict[str, Any]:
                     )
                     made.extend(r.get("created", []))
                     errs.extend(r.get("errors", []))
+                    for key in refresh_totals:
+                        refresh_totals[key] += int((r.get("opening_refresh") or {}).get(key, 0))
                     width_plan.append({
                         "index": plan["index"],
                         "kind": plan["kind"],
@@ -346,12 +349,23 @@ def _build_impl(spec: dict[str, Any], timeout: float) -> dict[str, Any]:
             result["opening_sizes"] = [m.get("size") for m in made]
             result["opening_errors"] = (prescan_errors + errs)[:10]
             result["opening_width_plan"] = width_plan
+            result["opening_refresh"] = refresh_totals
+            all_open_errors = prescan_errors + errs
+            if all_open_errors:
+                # 实体可能已经复制出来，但全部或部分副本没有完成宽度回写/校验。
+                # 此时必须明确是部分完成，不能沿用旧的“有新实体就整体成功”。
+                result["ok"] = False
+                result["failed_stage"] = "openings"
+                result["partial_result"] = bool(made or result["completed_stages"])
+                result["opening_partial"] = bool(made)
+                result["opening_error_count"] = len(all_open_errors)
             unverified = [w for w in width_plan if w["status"] == "width_unverified"]
             if unverified:
                 result["width_warning"] = (
                     "有 %d 个门窗没有给宽度、模板宽度也未登记，克隆出来的宽度等于模板宽度。"
                     "要用指定宽度，请先 register_opening_template 登记模板宽度。" % len(unverified))
-            result["completed_stages"].append("openings")
+            if not all_open_errors:
+                result["completed_stages"].append("openings")
         except Exception as exc:  # noqa: BLE001
             return fail("openings", exc)
 

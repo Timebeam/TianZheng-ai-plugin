@@ -7,6 +7,21 @@
 
 ---
 
+## 2026-12-18 先看：兼容性更新
+
+本仓库已接入 **T30-Arch V1.0 Build241231 + AutoCAD 2024（24.3）** 的贡献者反馈路径：显式墙宽、复制门窗 Width 回写、自定义轴网/点标注、车位新建/编号。**T30 与历史 V2.0 组合未在本机复测；这些报告保持贡献者证据。**
+
+2026-12-18 本机真实运行的是 **T20天正建筑软件 V10.0 + AutoCAD 2022**。直接调用仓库 Python 函数经 pywin32/COM 测试了四条路径（**不是 MCP 协议层端到端，未验证保存重开**），完整数值、截图与边界见 [实测报告](docs/实测报告-T20V10-AutoCAD2022.md) 和 README 顶部：
+
+- **墙宽：** `get_wall_width('FC')` 经修复后的原始 COM GET 读到 120/120/240；`set_wall_width('FC',220)` 逐侧写 110 并回读，总宽 220，包围盒 Y ±120→±110，实体数仍 1；一次 `_.U` 恢复 120/120/240 和 ±120。早期进程内 AutoLISP 探针（句柄 `2CE`）还观察到中间态 100/120/220。任意失败自动回滚、偏心/弧墙、`TWallThick_C` 未实测。
+- **门窗开洞：** 真实 `MC` 建原生门 `173`（1120×2100，墙 `HoleArea=2.35`）。`clone_from_template` 副本 `174` 自动刷新 `verified=1`，Width 回读 1120，宿主墙 `HoleArea=4.70`。另用裸 `Copy` 的 `175` 宽度虽为 1120，但宿主仍 4.70；`refresh_opening_width('175')` 返回 `verified=true` 后宿主洞面积 7.06。工具的常规 `verified` 仍只核对 Width；窗、异形、`build_plan` 全流程、删除恢复、失败回滚未实测。
+- **轴网：** `create_custom_axis_grid` 创建并回读 8 条 `DOTE` LINE。T20 上原生 `TAxisDim2p` 两方向均失败，历史为“选择无效, 重新选择!”。默认 `plain_fallback=True` 随后在 `T20-AXIS-COMPAT` 层创建并逐项回读普通 TEXT/CIRCLE/LINE 共 14/8/8；文本为 1–4、A–D、间距 6000×3、5000×3。整体 `ok=true` 只表示兼容标注完成，`native_ok=false`、原生计数 0；不是天正轴号/尺寸对象。独立 `annotate_axis_span`/`annotate_single_axis` 仍仅原生，未在 T20 跑通。
+- **车位：** `create_parking_spaces` 在 30000 mm 样本新增 12 个 POLYLINE 和 12 个 BLOCKREFERENCE（0→24）；`number_parking_spaces` 探测到 `TParkingNumber`，新增 12 个 `TDBTEXT`（24→36，2.48 s），查询到 `PKNG-SIGN` 层句柄 `132`–`13D`。没有提取编号文字或验证 `_C` 变体。
+
+离线 `python/tests/test_t30_feedback.py` 为 **50 passed、9 subtests**；全量 **225 passed、89 subtests**。实机暴露并修复了 raw COM GET 标志、`AcDbLine` 类型归一、瞬态 `doc.Name` 读取、T20 命令名及 `PostCommand` 静默未执行等问题，详见 CHANGELOG。接手后优先补真实失败回滚、保存重开、其他构建/门窗/轴网原生路径以及真正 MCP 协议端到端；不要把兼容标注当作原生天正对象。
+
+---
+
 ## 0. 先读这段
 
 这个项目是 **DSH（DeepSeek Harness）的 MCP 插件**，让 AI 能驱动**真实运行中的

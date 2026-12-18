@@ -20,7 +20,8 @@ from .tianzheng_query import KNOWN_TCH_TYPES
 
 SERVER_NAME = "t20_arch"
 
-# 这些天正命令必须先"在图形里选对象/点位置"，纯 COM 走不完，属于 GUI 档。
+# 通用 run_command 直接跑这些选类命令时仍可能停在“选择对象”；已接入的专用工具
+# （车位编号、单轴标注、自定义轴网）走各自的无鼠标路径，不靠这张名单判断可行性。
 GUI_SELECT_COMMANDS = (
     "TDIMRAD", "TDIMDIA", "TCOUNTAREA", "THATCHAREA", "TTEXTADDFRAME",
     "TPARKINGNUMBER", "TSORTSPACE", "TPARTWALL", "TSINGLEAXISDIM",
@@ -29,11 +30,10 @@ GUI_SELECT_COMMANDS = (
 # 给使用本插件的 AI（DeepSeek 等纯文本/终端宿主）的固定提示语：
 # 初次使用、或者遇到选择类命令点不动时，照这句回复用户即可（短，一句）。
 GUI_HINT_ZH = (
-    "温馨提示：这个插件有几类命令（半径/直径标注、面积统计、填充面积、文字加框、"
-    "车位编号、房间排序、墙体分段、单轴标注、轴网标注）必须先在图里用鼠标点中对象，纯文本/"
-    "终端型 AI 点不了，会停在“选择对象”。如果你想要更顺手的操作、并用上这些功能，"
-    "建议改用**具备桌面 GUI 控制能力的 AI 工具**（例如豆包 PC 客户端）来驱动本插件："
-    "它能截图定位、自己算屏幕坐标、真的把鼠标点下去，功能更全、体验更顺。"
+    "提示：用通用 run_command 跑半径/直径标注、面积统计、填充面积、文字加框、房间排序、"
+    "墙体分段等选择类命令时，可能仍会停在“选择对象”，此时需要图形界面点选。"
+    "车位编号、单轴标注、自定义轴网已有专用无鼠标工具，优先用它们；兼容性按天正版本和实例探测。"
+    "如果想让更多选择类命令更顺手，可由具备桌面 GUI 控制能力的宿主接管点选。"
 )
 
 # 用户追问“那我到底该怎么做”时给的分步说明（可直接照抄转述）。
@@ -41,8 +41,8 @@ GUI_STEPS_ZH = (
     "具体操作分三步，不用重画：\n"
     "1. 先在当前环境里把能做的做完：轴网、墙体、房间、门窗、图框、表格、导出、查询"
     "这些都不需要鼠标，直接用就行。\n"
-    "2. 做到要点选的那几类命令（半径/直径标注、面积统计、填充面积、文字加框、"
-    "房间排序、墙体分段、单轴标注、轴网标注、车位编号）之前，先把这张图存盘（save_drawing），"
+    "2. 做到通用 run_command 仍停在选择的命令（半径/直径标注、面积统计、填充面积、文字加框、"
+    "房间排序、墙体分段等；车位编号/单轴标注/自定义轴网优先用专用工具）之前，先把这张图存盘（save_drawing），"
     "然后停手。\n"
     "3. 打开豆包 PC 客户端（或任何能自己截屏、点鼠标的 AI 工具），把这张 dwg 的完整"
     "路径发给它，说“接着把剩下的标注/统计补上”。它在同一个 CAD 里点完，你把结果"
@@ -312,7 +312,7 @@ def run_tianzheng_command(
                 payload.setdefault("user_steps_zh", GUI_STEPS_ZH)
                 payload.setdefault(
                     "hint_reason",
-                    "纯文本宿主无法在图形里选择对象，这条命令需要真实鼠标点选。"
+                    "通用 run_command 没有完成这条选择类命令；可能需要图形界面点选，或改用已接入的专用工具。"
                 )
         return _dump(payload)
     except Exception as exc:  # noqa: BLE001
@@ -895,6 +895,190 @@ def build_plan(spec: str) -> str:
         return _dump(scene_build.build_plan(json.loads(spec)))
     except Exception as exc:  # noqa: BLE001
         return _dump({"ok": False, "error": str(exc)})
+
+
+# --------------------------------------------------------------------------- #
+# T30 feedback paths: live-discovered COM properties and point-driven commands
+# --------------------------------------------------------------------------- #
+@mcp.tool(
+    name="get_wall_width",
+    description=(
+        "READ-ONLY probe of a straight wall's raw COM width properties LeftWidth / RightWidth / "
+        "TotalWidth. Resolve DISPIDs by name on THIS instance (they are not stable constants). "
+        "Reported on T30-Arch V1.0 Build241231 + AutoCAD 2024; also verified locally through "
+        "pywin32 on T20 V10.0 + AutoCAD 2022. V2.0, arc/eccentric walls not covered. "
+        "Returns values, dispid per property, centered flag, "
+        "and ok=false per missing property. Pass an entity handle from list_tianzheng_entities."
+    ),
+)
+def get_wall_width(handle: str) -> str:
+    try:
+        from . import wall_width
+        return _dump(wall_width.get_wall_width(handle))
+    except Exception as exc:  # noqa: BLE001
+        return _dump({"ok": False, "error": str(exc), "error_type": type(exc).__name__, "handle": handle})
+
+
+@mcp.tool(
+    name="set_wall_width",
+    description=(
+        "MODIFIES one isolated, centered straight wall: set total thickness in mm by writing "
+        "half to LeftWidth and half to RightWidth, then Regen(1), then read back all three. "
+        "Only accepts a runtime-confirmed interface with LeftWidth==RightWidth and "
+        "LeftWidth+RightWidth==TotalWidth; refuses eccentric walls. Two PUTs happen inside one "
+        "undo group; checks each write and reports partial/rollback truthfully. Evidence: "
+        "Reported on T30-Arch V1.0 Build241231 + AutoCAD 2024 and verified locally through "
+        "pywin32 on an isolated T20 V10.0 + AutoCAD 2022 straight wall (220 mm readback, "
+        "geometry updated, one undo restored 240 mm). V2.0, arc walls, save/reopen unverified. "
+        "For batch changes use TWallThick_C via "
+        "run_tianzheng_command only after per-version probing."
+    ),
+)
+def set_wall_width(handle: str, width: float) -> str:
+    try:
+        from . import wall_width
+        return _dump(wall_width.set_wall_width(handle, width))
+    except Exception as exc:  # noqa: BLE001
+        return _dump({"ok": False, "error": str(exc), "error_type": type(exc).__name__, "handle": handle})
+
+
+@mcp.tool(
+    name="refresh_opening_width",
+    description=(
+        "Refresh one existing Tianzheng door/window (usually a freshly copied handle) using "
+        "T30's reported IComOpening.Width GET/PUT: read the copy's own numeric Width, PUT the "
+        "same value back, Regen(1), read Width again. Use after a bare Copy/Move left the "
+        "destination wall hole area at zero. Returns verified/mutated/width/readback. Here "
+        "verified means Width PUT plus readback after Regen succeeded, NOT independent "
+        "verification of HoleArea on a particular wall. Does not guess width from geometry. "
+        "Preferred: clone_from_template/build_plan now do this per "
+        "copied opening automatically and report opening_refresh. Reported on T30; locally "
+        "verified via pywin32 on T20 V10.0 + AutoCAD 2022 (raw-copied door left host wall "
+        "HoleArea at 4.70, same-value refresh raised it to 7.06). If Width is unavailable on "
+        "another build the result is ok=false without claiming refresh."
+    ),
+)
+def refresh_opening_width(handle: str) -> str:
+    try:
+        return _dump(template_clone.refresh_opening_width(handle))
+    except Exception as exc:  # noqa: BLE001
+        return _dump({"ok": False, "error": str(exc), "error_type": type(exc).__name__, "handle": handle})
+
+
+@mcp.tool(
+    name="create_custom_axis_grid",
+    description=(
+        "Draw a non-interactive custom orthogonal axis grid as native LINEs on DOTE, then "
+        "optionally batch-annotate each direction with TAxisDim2p. Give x_offsets/y_offsets "
+        "(axis positions relative to origin) OR x_spacings/y_spacings (positive gaps; n gaps give "
+        "n+1 lines); give both X and Y. extension extends all lines past the outer axes. "
+        "Example for a 24x15 m grid: x_spacings=[6000,6000,6000,6000], "
+        "y_spacings=[5000,5000,5000]. Annotation sends points on first/last axes then Enter "
+        "to end exclusion. Reports per-line handles, DOTE/LINE count delta and annotation result. "
+        "a single axis in a direction is skipped (overall ok=false) and needs annotate_single_axis. "
+        "Live T20 V10.0 + AutoCAD 2022 rejected TAxisDim2p selection of raw DOTE lines. With "
+        "plain_fallback=true (default), each failed direction is annotated instead on separate "
+        "layer T20-AXIS-COMPAT with ordinary AutoCAD TEXT/CIRCLE/LINE: numbered bubbles 1..N, "
+        "letter bubbles A.., leaders and spacing texts. Verified by layer/type count deltas and "
+        "TextString readback; native_ok=false and verified_by=plain_compat, not TCH_AXIS_LABEL. "
+        "These are visual compatibility annotations, not native Tianzheng dimension objects. "
+        "Set plain_fallback=false for native-only. Created lines are kept if annotation fails; "
+        "partial/incomplete reported. Save/reopen and other builds unverified."
+    ),
+)
+def create_custom_axis_grid(origin: str = "0,0", x_offsets: list[float] | None = None,
+                            y_offsets: list[float] | None = None,
+                            x_spacings: list[float] | None = None,
+                            y_spacings: list[float] | None = None,
+                            extension: float = 0.0, annotate: bool = True,
+                            annotation_timeout: float = 30.0,
+                            plain_fallback: bool = True) -> str:
+    try:
+        from . import axis_grid
+        return _dump(axis_grid.create_custom_axis_grid(
+            origin=origin, x_offsets=x_offsets, y_offsets=y_offsets,
+            x_spacings=x_spacings, y_spacings=y_spacings, extension=extension,
+            annotate=annotate, annotation_timeout=annotation_timeout,
+            plain_fallback=plain_fallback,
+        ))
+    except Exception as exc:  # noqa: BLE001
+        return _dump({"ok": False, "error": str(exc), "error_type": type(exc).__name__})
+
+
+@mcp.tool(
+    name="annotate_axis_span",
+    description=(
+        "Annotate several parallel axes using TAxisDim2p with two points (each on the first / "
+        "last axis), then Enter to end exclusion; verifies TCH_AXIS_LABEL delta. Use for "
+        "individually drawn axes, or call create_custom_axis_grid to draw and annotate together. "
+        "This standalone tool is native-only: on live T20 V10.0 + AutoCAD 2022 it failed to "
+        "select raw COM DOTE lines. Use create_custom_axis_grid for the verified plain fallback."
+    ),
+)
+def annotate_axis_span(start_point: str, end_point: str, timeout_seconds: float = 30.0) -> str:
+    try:
+        from . import axis_grid
+        return _dump(axis_grid.annotate_axis_span(start_point, end_point, timeout_seconds))
+    except Exception as exc:  # noqa: BLE001
+        return _dump({"ok": False, "error": str(exc), "error_type": type(exc).__name__})
+
+
+@mcp.tool(
+    name="annotate_single_axis",
+    description=(
+        "Single-axis Tianzheng annotation with TAxisDimp using one point on the axis; "
+        "verifies TCH_AXIS_LABEL delta. T30 command name follows contributor feedback; "
+        "only one point is sent (no extra Enter). Exact interactive prompts are not independently "
+        "reproduced here, so failures are reported, "
+        "never assumed successful."
+    ),
+)
+def annotate_single_axis(point: str, timeout_seconds: float = 30.0) -> str:
+    try:
+        from . import axis_grid
+        return _dump(axis_grid.annotate_single_axis(point, timeout_seconds))
+    except Exception as exc:  # noqa: BLE001
+        return _dump({"ok": False, "error": str(exc), "error_type": type(exc).__name__})
+
+
+@mcp.tool(
+    name="create_parking_spaces",
+    description=(
+        "Create parking stalls with TParkingSpace using start and end points then Enter to "
+        "finish, without mouse clicks. Verifies a positive model-space total delta and returns "
+        "type_deltas. Reported on T30-Arch V1.0 Build241231 + AutoCAD 2024; locally verified "
+        "via pywin32 on T20 V10.0 + AutoCAD 2022 (12 polylines + 12 block references for the "
+        "tested 30000 mm span). Other sizes, re-open behavior unverified. Check coordinates "
+        "and returned counts before numbering."
+    ),
+)
+def create_parking_spaces(start_point: str, end_point: str, timeout_seconds: float = 30.0) -> str:
+    try:
+        from . import parking
+        return _dump(parking.create_parking_spaces(start_point, end_point, timeout_seconds))
+    except Exception as exc:  # noqa: BLE001
+        return _dump({"ok": False, "error": str(exc), "error_type": type(exc).__name__})
+
+
+@mcp.tool(
+    name="number_parking_spaces",
+    description=(
+        "Number parking stalls with the live-registered TParkingNumber / TParkingNumber_C "
+        "command without mouse clicks: two box-selection "
+        "corner points, Enter to confirm selection, then a point on the side where labels go. "
+        "Checks only the TCH_TEXT/TDbText count delta, not label contents or starting number. "
+        "Use after create_parking_spaces or on existing stalls. Contributor-tested on T30; "
+        "the T20 local test confirmed TParkingNumber added 12 texts. Inspect returned "
+        "type_deltas and query the drawing for handles, layer and contents."
+    ),
+)
+def number_parking_spaces(corner1: str, corner2: str, side_point: str,
+                          timeout_seconds: float = 30.0) -> str:
+    try:
+        from . import parking
+        return _dump(parking.number_parking_spaces(corner1, corner2, side_point, timeout_seconds))
+    except Exception as exc:  # noqa: BLE001
+        return _dump({"ok": False, "error": str(exc), "error_type": type(exc).__name__})
 
 
 def main() -> None:

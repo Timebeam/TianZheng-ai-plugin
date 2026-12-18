@@ -22,7 +22,9 @@ Design notes that drove this implementation (learned the hard way on T20-Arch V1
 from __future__ import annotations
 
 import os
+import re
 import time
+import uuid
 from typing import Any, Sequence
 
 from . import dialog, sendinput, winmsg
@@ -397,6 +399,110 @@ def clear_pending(app: Any) -> dict[str, Any]:
     except Exception:
         report["cleared"] = None
     return report
+
+
+def _resolve_command_impl(
+    candidates: list[str], token: str = "T20PROBEAVAILABLE",
+) -> dict[str, Any]:
+    """Return the first command registered in the *running* CAD session.
+
+    ``getcname`` is an AutoLISP built-in and answers for both native AutoCAD
+    and Tianzheng-registered commands.  The ASCII sentinels make the result
+    independent of the UI language.  This is deliberately a runtime probe:
+    T20 calls the parking-number command ``TParkingNumber`` while T30 uses
+    ``TParkingNumber_C``, so the executable name is not a reliable proxy for
+    the command name.
+    """
+    if not re.fullmatch(r"[A-Za-z0-9_]+", token):
+        raise ValueError(f"invalid probe token: {token!r}")
+    missing_token = token.replace("AVAILABLE", "MISSING", 1)
+    if missing_token == token:
+        missing_token = token + "_MISSING"
+    app = _attach_app()
+    clear_pending(app)
+    doc = _active_document()
+    if not is_owned_document(doc) and not allow_foreign_document():
+        raise AcadError(
+            "Refusing to probe commands in a drawing this server did not create."
+        )
+    _wait_quiescent(app, timeout=20.0)
+    checked: list[dict[str, Any]] = []
+    for candidate in candidates:
+        if not re.fullmatch(r"[A-Za-z0-9_]+", candidate):
+            raise ValueError(f"invalid Tianzheng command name: {candidate!r}")
+        # The sentinel is derived only from the validated ASCII command name;
+        # it is not caller-controlled Lisp code.
+        expression = (
+            f'(princ (if (getcname "{candidate}") '
+            f'"{token}" "{missing_token}"))\n'
+        )
+        try:
+            doc.SendCommand(expression)
+            # SendCommand returns before AutoCAD has fully left the Lisp
+            # evaluation.  Let the command line settle before handing control
+            # back; otherwise the next runner call may clear_pending() with
+            # ESC and discard the command it just posted.
+            _wait_quiescent(app, timeout=5.0)
+            # Measured on T20-Arch V10 / AutoCAD 2022: IsQuiescent can turn
+            # true before the command-line input buffer is ready again.  With
+            # 0.2s or 0.9s here the immediately following TParkingNumber was
+            # swallowed; 2.5s made the same call succeed (12 TDbText added).
+            time.sleep(2.5)
+            prompt = str(call_with_retry(
+                lambda: doc.GetVariable("LASTPROMPT"), attempts=4, delay=0.2,
+            ))
+        except Exception as exc:  # noqa: BLE001 - reported as an uncertain probe
+            return {
+                "ok": False,
+                "command": None,
+                "checked": checked + [{"name": candidate, "error": str(exc)}],
+                "error": f"AutoLISP getcname 探测失败：{exc}",
+            }
+        if token in prompt:
+            checked.append({"name": candidate, "available": True})
+            return {"ok": True, "command": candidate, "checked": checked,
+                    "method": "AutoLISP getcname"}
+        if missing_token in prompt:
+            checked.append({"name": candidate, "available": False})
+            continue
+        # Never silently fall back to a command we could not positively
+        # identify: the probe output format may differ on a future build.
+        return {
+            "ok": False,
+            "command": None,
+            "checked": checked + [{"name": candidate, "available": None}],
+            "last_prompt": prompt,
+            "error": "无法从 AutoLISP getcname 的输出确认该命令是否已注册。",
+        }
+    return {
+        "ok": False,
+        "command": None,
+        "checked": checked,
+        "error": "当前 CAD 会话未注册候选命令：" + " / ".join(candidates),
+    }
+
+
+def resolve_command(candidates: Sequence[str]) -> dict[str, Any]:
+    """Probe candidate Tianzheng command names in the active CAD session.
+
+    Returns ``{"ok": True, "command": <first registered name>, "checked": ...}``
+    or a structured failure.  No drawing entities are created or edited.
+    """
+    names = [str(name).strip() for name in candidates if str(name).strip()]
+    if not names:
+        return {"ok": False, "command": None, "checked": [],
+                "error": "没有可探测的命令名。"}
+    # A fresh sentinel per probe keeps a stale sticky LASTPROMPT from being
+    # mistaken for this probe's output.
+    token = f"T20PROBEAVAILABLE_{uuid.uuid4().hex[:10]}"
+    result = _com(_resolve_command_impl, names, token, timeout=30.0)
+    if result.get("ok"):
+        try:
+            app = _attach_app()
+            result["post_probe_quiescent"] = bool(app.GetAcadState().IsQuiescent)
+        except Exception as exc:  # noqa: BLE001 - probe result stays useful
+            result["settle_warning"] = str(exc)
+    return result
 
 
 def _run_with_dialog_impl(
@@ -1807,6 +1913,7 @@ def run_command(
     mode: str = "async",
     auto_dismiss_ui: bool = True,
     verify_layer: str | None = None,
+    retry_unaccepted: bool = False,
 ) -> dict[str, Any]:
     """Run a Tianzheng command and verify the model actually changed.
 
@@ -1814,8 +1921,7 @@ def run_command(
           "sync"  -> SendCommand (blocks; only safe for commands with no UI)
     verify_layer restricts the success check to one layer (e.g. DOTE for axes).
     """
-    return _com(
-        _run_impl,
+    args = (
         command,
         list(inputs or []),
         verify_type,
@@ -1823,8 +1929,27 @@ def run_command(
         str(mode),
         bool(auto_dismiss_ui),
         verify_layer,
-        timeout=float(timeout) + 90.0,
+        bool(retry_unaccepted),
     )
+    result: dict[str, Any] = {}
+    # A swallowed PostCommand needs a *new* COM invocation to recover on the
+    # T20 builds tested; re-posting inside the same worker invocation did not.
+    for attempt in range(1, 4):
+        result = _com(_run_impl, *args, timeout=float(timeout) + 90.0)
+        if result.get("dispatch_accepted", True):
+            result["dispatch_rounds"] = attempt
+            return result
+        if not retry_unaccepted:
+            return result
+        if attempt < 3:
+            # A silent post is followed by one fresh getcname probe before the
+            # next COM invocation.  This exact sequence (probe, direct main-
+            # thread GetAcadState, then run_command) was reliable on T20.
+            probe = resolve_command([command])
+            if not probe.get("ok"):
+                result["retry_probe"] = probe
+                return result
+    return result
 
 
 def _run_impl(
@@ -1835,6 +1960,7 @@ def _run_impl(
     mode: str,
     auto_dismiss_ui: bool,
     verify_layer: str | None = None,
+    retry_unaccepted: bool = False,
 ) -> dict[str, Any]:
     app = _attach_app()
     # Clear anything a previous run left hanging BEFORE touching the document:
@@ -1870,6 +1996,13 @@ def _run_impl(
 
     started = time.time()
     com_error: str | None = None
+    dispatch_attempts = 1
+    dispatch_unaccepted = False
+    baseline_prompt = None
+    try:
+        baseline_prompt = _last_prompt(doc)
+    except Exception:
+        pass
 
     if mode == "sync":
         try:
@@ -1883,6 +2016,31 @@ def _run_impl(
         # Tianzheng commands open UI and a synchronous SendCommand never returns.
         try:
             doc.PostCommand(payload)
+            # On T20-Arch V10 / AutoCAD 2022, PostCommand can return normally
+            # yet never reach the command line right after a synchronous
+            # SendCommand/getcname probe.  In that state AutoCAD stays
+            # quiescent, LASTPROMPT stays at the baseline and no entity changes.
+            # Re-post only on that positive evidence; if the app is busy, the
+            # prompt changed or the model changed, never risk a duplicate.
+            for _ in range(2):
+                time.sleep(0.8)
+                try:
+                    current_prompt = _last_prompt(doc)
+                    still_quiescent = bool(app.GetAcadState().IsQuiescent)
+                    unchanged_model = (
+                        _count_observed(doc, observed, verify_layer) == before_typed
+                    )
+                except Exception:
+                    break  # busy or uncertain: the command may have started
+                if (not still_quiescent or not unchanged_model
+                        or current_prompt != baseline_prompt):
+                    break
+                doc.PostCommand(payload)
+                dispatch_attempts += 1
+            else:
+                # Only the opt-in path returns early.  The caller will enter
+                # again through a fresh COM invocation; no entity was changed.
+                dispatch_unaccepted = retry_unaccepted
         except Exception as exc:  # noqa: BLE001
             # Fall back to the blocking call, but do not let it hang forever:
             # the COM worker timeout still applies.
@@ -1897,7 +2055,7 @@ def _run_impl(
     deadline = started + timeout
     last_typed = before_typed
     stable_rounds = 0
-    while time.time() < deadline:
+    while time.time() < deadline and not dispatch_unaccepted:
         time.sleep(0.4)
         if auto_dismiss_ui and pid:
             acted = winmsg.cancel_dialogs(pid)
@@ -1965,6 +2123,8 @@ def _run_impl(
         "verify_type": observed,
         "verify_mode": verify_mode,
         "mode": mode,
+        "dispatch_attempts": dispatch_attempts,
+        "dispatch_accepted": not dispatch_unaccepted,
         "counts": {
             "before": before_typed,
             "after": after_typed,

@@ -184,6 +184,7 @@ _LABEL_WORDS: dict[str, tuple[str, ...]] = {
     "width": ("门宽", "窗宽", "宽度", "宽"),
     "sill": ("窗台高", "门槛高", "门槛", "窗台", "台高"),
     "thickness": ("板厚度", "板厚", "墙厚", "厚度", "墙宽"),
+    "wall_thickness": ("墙总厚", "总墙厚", "墙厚", "墙宽", "总厚度", "厚度"),
     "x_spacing": ("横向间距", "x间距", "x方向间距", "开间", "间距"),
     "y_spacing": ("纵向间距", "y间距", "y方向间距", "进深"),
     "x_bays": ("横向跨数", "x跨数", "x方向跨数"),
@@ -198,7 +199,7 @@ def _labelled_number(text: str, field_name: str) -> float | None:
     words = sorted(_LABEL_WORDS.get(field_name, ()), key=len, reverse=True)
     for word in words:
         pattern = re.compile(
-            re.escape(word) + r"\s*(?:是|为|[:=])?\s*(" + _NUM + r")\s*" + _UNIT_RE.pattern,
+            re.escape(word) + r"\s*(?:是|为|改为|改成|设为|设成|调为|调到|到|[:=])?\s*(" + _NUM + r")\s*" + _UNIT_RE.pattern,
             re.IGNORECASE,
         )
         for match in pattern.finditer(text):
@@ -386,7 +387,7 @@ def parse(text: str) -> ParseResult:
             continue
 
         if pspec.kind in ("number", "integer"):
-            value = _labelled_number(norm, name)
+            value = _labelled_number(norm, "wall_thickness" if spec.key == "wall_width" else name)
             if name in ("x_spacing", "y_spacing") and value is None:
                 # Only fall back to a bare "间距" when neither axis was labelled;
                 # otherwise "纵向间距5000" would be stolen as the X spacing.
@@ -427,6 +428,24 @@ def parse(text: str) -> ParseResult:
                 params[name] = int(round(value))
             else:
                 params[name] = value
+            continue
+
+        if pspec.kind == "handle":
+            # Entity handles are hexadecimal strings owned by AutoCAD, not numeric
+            # dimensions. Require an explicit label so a bare 300 cannot be
+            # mistaken for a wall handle.
+            match = re.search(
+                r"(?:句柄|handle)\s*(?:是|为|[:=])?\s*(?:0x)?([0-9A-Fa-f]+)(?![0-9A-Za-z])",
+                norm, re.IGNORECASE,
+            )
+            if match:
+                params[name] = match.group(1).upper()
+            elif pspec.required:
+                result.issues.append(Issue(
+                    "MISSING_PARAMETER",
+                    "缺少 '" + name + "'。" + (pspec.hint or ""),
+                    "示例：" + spec.example, name,
+                ))
             continue
 
         if pspec.kind == "text":

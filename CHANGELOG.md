@@ -4,6 +4,97 @@ All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] - 2026-12-18
+
+### Added
+
+- **T30-Arch V1.0 Build241231 + AutoCAD 2024 compatibility paths**, based on
+  contributor reports. That T30 environment and the historical V2.0
+  Build250811 + AutoCAD 2022 baseline were not available locally.
+  On a separate real **T20 V10.0 + AutoCAD 2022**, direct calls to this
+  repository's Python functions through pywin32/COM (not the MCP protocol
+  layer) verified all four paths on disposable drawings:
+  - `get_wall_width` / `set_wall_width`: raw DISPIDs 2/3/31 for
+    `LeftWidth`/`RightWidth`/`TotalWidth`; 120/120/240 → 110/110/220 with
+    verified readback, wall bbox ±120 → ±110 and one entity unchanged;
+    one `_.U` restored 120/120/240 and ±120. An earlier in-process AutoLISP
+    probe also observed the intermediate 100/120/220 state.
+  - Native door `173` (1120×2100) on a straight wall with `HoleArea=2.35`:
+    `clone_from_template` copy `174` reported `opening_refresh.verified=1`,
+    Width readback 1120 and wall `HoleArea=4.70`. A separate raw-`Copy` door
+    `175` left `HoleArea=4.70`; `refresh_opening_width('175')` returned
+    `verified=true` and the independently read wall area became 7.06.
+  - Eight DOTE LINEs created/read back for 3×6000 + 3×5000 spacing. Native
+    `TAxisDim2p` failed in both directions on this T20. The new default
+    plain-AutoCAD fallback then drew and read back ordinary TEXT/CIRCLE/LINE
+    annotations on `T20-AXIS-COMPAT` (14/8/8 total; labels 1–4, A–D and
+    spacings 6000/5000). These are compatible visual annotations, not native
+    Tianzheng dimensions; `native_ok=false` and the native count is zero.
+  - Parking creation produced 12 polylines + 12 block references (0 → 24).
+    Numbering used live `TParkingNumber` and added 12 `TDbText` objects
+    (24 → 36), on `PKNG-SIGN`; only type/count/layer/handles were read back,
+    not numbering strings. See [the full report](docs/实测报告-T20V10-AutoCAD2022.md)
+    for commands, measurements and remaining gaps.
+  - Explicit wall width properties (`LeftWidth` / `RightWidth`, read-only
+    `TotalWidth`) with runtime name lookup, unit conversion, readback,
+    guarded double write and rollback in `wall_profile` / `change_wall_width`;
+    optional foreground `TWallThick_C` command fallback. No geometry guessing.
+  - Opening `Width` GET / same-value PUT + Regen after Copy/Move, directly or
+    inside template/batch cloning, without silently treating a readback as an
+    independently verified wall `HoleArea`.
+  - `TAxisDimp` / `TAxisDim2p` native point paths and custom DOTE line spacing;
+    single-axis input sends one point only, skipped directions keep the overall
+    result `ok=false` with `partial=true`. `create_custom_axis_grid` now accepts
+    `plain_fallback=True` (default): a failed native direction is annotated
+    with ordinary AutoCAD TEXT/CIRCLE/LINE on `T20-AXIS-COMPAT`, with exact
+    label/layer/count readback and explicit `native_ok=false` /
+    `verified_by="plain_compat"`. Set it to `false` for native-only behavior.
+  - `TParkingSpace` + `TParkingNumber_C` point/window-selection workflow;
+    verification counts new TDbText/TCH_TEXT and does not claim to check label
+    contents.
+- `python/tests/test_t30_feedback.py`: offline fake-COM tests for these paths,
+  including bounded opt-in recovery for swallowed `PostCommand`, partial
+  fallback failure, native-success/no-fallback, and transient document-name
+  readback. Focused suite: **50 passed, 9 subtests passed**. Full suite:
+  **225 passed, 89 subtests passed** (run with the installed `mcp`/pywin32
+  dependencies; see HANDOFF for the environment).
+- `docs/evidence/t20-axis-compat-result.json` and `.png`: retained readback
+  output and screenshot from the live T20 compatibility-axis run.
+- `repro/t20_wall_width_probe.lsp`: read-only-by-default AutoLISP probe for a
+  real, isolated centered wall, with an explicit opt-in for the two-width write
+  and undo-group check; raw values and scope are recorded in README.
+
+### Changed
+
+- `tianzheng_runner.run_command` accepts explicit `retry_unaccepted=True`:
+  an unaccepted dispatch is followed by a fresh `getcname` probe and a new COM
+  round, capped at three rounds and stopped if the probe fails. Only
+  `parking.number_parking_spaces` opts in; default command behavior is
+  unchanged. A real T20 run recovered on the second round and added all 12
+  numbering texts; the final code succeeded in one round on a fresh drawing.
+- README, `未实现功能.md`, capability hints and template instructions now scope
+  the old “impossible / mouse mandatory” claims to the old environment and
+  separate contributor observations, offline control-logic tests, and the
+  locally reproduced T20 measurements. MCP tool descriptions now state which
+  paths are native Tianzheng objects and which are plain-AutoCAD compatibility
+  annotations.
+
+### Fixed
+
+- `raw_com.py` used Invoke flag `1` (METHOD) for property GET, causing
+  “找不到成员” on live T20 despite valid DISPIDs; corrected to
+  `DISPATCH_PROPERTYGET=2` (PUT remains 4) and updated the fake dispatch.
+- `axis_grid._dote_line_count` compared the object name to `LINE`, while live
+  COM reports `AcDbLine`; now normalizes through `normalize_type`. Fake lines
+  use the real object name.
+- Axis drawing/plain annotation no longer discard completed work when a
+  diagnostic `doc.Name` read is transiently rejected; the document name falls
+  back to an empty string and the actual layer/type verification remains.
+- `tianzheng_runner.resolve_command` probes live command registration with a
+  unique token and restores COM acceptance; parking numbering enables bounded
+  fresh-round retry and uses `TParkingNumber` on T20, retaining the `_C`
+  candidate for other builds.
+
 ## [0.11.0] - 2026-12-03
 
 ### Fixed

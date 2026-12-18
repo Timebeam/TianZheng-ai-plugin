@@ -20,16 +20,70 @@ Tianzheng objects are **ARX custom objects**. This is the whole design premise:
 
 So this plugin is not "a wall drawer". It is a **reliable bridge that delivers a command to an AutoCAD process that already has Tianzheng loaded — and then proves the command actually worked**.
 
-`SendCommand` returns nothing. The only objective proof of success is that the entity count really increased. Every execution path enforces that check and **never reports success without evidence**.
+`SendCommand` returns nothing. Creation paths use entity-count readback as objective evidence; property edits use different evidence, such as a COM value readback (see the report boundary below). Results are scoped to what was actually verified.
 
 ---
 
 
-> **不提供：改墙厚。** 该功能太难实现，暂不提供；需要改墙厚时请在天正界面里手动操作。
+> **改墙厚、复制后开洞、车位编号、无鼠标轴网标注有了新的兼容性信息（2026-12-18）。** 下方“Verified capabilities”是旧环境的历史实测。本机在真实运行的 **T20天正建筑软件 V10.0 + AutoCAD 2022** 上，直接调用仓库 Python 函数并经 pywin32/COM 实测了四条路径：直墙宽度读写与撤销；原生门复制后的 `Width` 刷新及墙体 `HoleArea` 变化；轴网创建与兼容标注回退；车位新建与编号。**T30-Arch V1.0 Build241231 + AutoCAD 2024 的反馈仍是贡献者证据；本机也未跑 MCP 协议层端到端或存盘重开。** 轴网回退产生的是独立图层的普通 AutoCAD 标注，不是天正原生尺寸对象。详见[兼容性更新](#兼容性更新2026-12-18社区反馈)、[本机实测结果](#本机实测t20-v100--autocad-2022)及[完整实测报告](docs/实测报告-T20V10-AutoCAD2022.md)。
+
+## 兼容性更新（2026-12-18，社区反馈）
+
+贡献者在 **天正建筑 T30-Arch V1.0 Build241231 + AutoCAD 2024（24.3，64 位）**、独立空白图的当前会话里用 pywin32 / AutoLISP 报告了以下路径。**本机安装的是 T20 V10.0 + AutoCAD 2022（24.1s），没有贡献者的 T30 + AutoCAD 2024 环境，也没有重测历史基线 V2.0 Build250811 + AutoCAD 2022。** 下表先保留原始反馈，再列本机独立观察；两者不混作同一版本的证据。
+
+| 能力 | 新接入的路径 | T30 + AutoCAD 2024 反馈 | 本机 T20 V10.0 + AutoCAD 2022 实测 |
+|---|---|---|---|
+| 读/写普通直墙左右宽 | 原始属性 `LeftWidth` / `RightWidth` / `TotalWidth`；`get_wall_width` / `set_wall_width`；另有通用 `wall_profile` / `change_wall_width` 与可选命令回退 | 6000×3000 居中墙总宽 300 → 250 → 200，句柄/长度/高度/实体数不变，一次撤销恢复 300；`TotalWidth` 不直接赋值 | `set_wall_width('FC', 220)` 通过：Left/Right 各 110、总宽回读 220、墙包围盒 Y 从 ±120 变为 ±110、实体数仍 1；一次撤销恢复 120/120/240 和 ±120 |
+| 复制门窗后恢复宽度 | `refresh_opening_width`；`clone_from_template` 等副本在 Regen 后自动回写原 Width | 1120×2100 门：目标墙 `HoleArea` 0 → 2.35 m²，源墙仍 4.70；删副本后目标回 0。1500×1500 窗：目标墙 0 → 2.25 m² | 原生门 `173` 的 1120×2100；自动刷新副本 `174` 的 Width 回读 1120，目标墙 `HoleArea` 2.35 → 4.70；另用裸 `Copy` 的 `175` 复现目标仍为 4.70，调用 `refresh_opening_width('175')` 后变为 7.06 |
+| 自定义间距轴网并标注 | `create_custom_axis_grid`：COM 建 `DOTE` LINE；原生 `TAxisDim2p` 失败时可自动使用普通 AutoCAD 兼容标注（默认开启，可关闭） | 24×15 m 样本得到 2 个 `TDbAxisLabelSet`、8 个 `TDbDimension2`；同进程 AutoLISP 驱动 | 8 条 `DOTE` LINE 创建并回读成功；原生 `TAxisDim2p` 两方向均报“选择无效, 重新选择!”。兼容回退生成 `T20-AXIS-COMPAT` 层 14 个 TEXT、8 个 CIRCLE、8 个 LINE；回读编号 1–4 / A–D 和间距 6000 / 5000，原生标注对象为 0 |
+| 无鼠标车位编号 | `create_parking_spaces`（`TParkingSpace`）→ `number_parking_spaces`；先探测 `TParkingNumber` 再尝试 `TParkingNumber_C` | 给起终点、框选两角点并回车、给编号侧点，读到 5 个 `TDbText`；同一进程用 AutoLISP 读到 A001–A005 | 新建 30000 mm 样本得到 `POLYLINE × 12` + `BLOCKREFERENCE × 12`；实际命令为 `TParkingNumber`，新增 `TDBTEXT × 12`（模型空间 24 → 36），独立查询到 `PKNG-SIGN` 层 12 个文字；只核对类型、数量、图层和句柄，未读编号文字 |
+
+**证据边界，也是使用限制：**
+
+- 自动回写结果里的 `verified` 表示 **Width PUT、Regen、Width 回读成功**，插件函数本身不把任意预览面积或几何推测当宽度。本机额外由测试探针直接读取目标墙 `HoleArea`，验证了 `4.70 → 7.06` 的因果变化；这不是自动工具的常规返回值，也未覆盖其他门窗类型。
+- `WallWidth` 是显式属性路径，不是缩放。两次 PUT 之间可能已有中间状态；本插件检查目标与初始状态、逐次回读、失败时尽量恢复并报告 `verified` / `partial` / `rollback`。反馈只证明了一次成功操作可整体撤销，未证明任意失败/超时后自动回滚一定成功。
+- 墙厚命令 `TWallThick_C` 另列为**可选命令回退**：贡献者把四面墙完整放进视口、逐次给两个框选角点、空字符串结束并给目标宽度 240，命令报告选到 4 面，句柄保留、宽 300 → 240。它是前台命令输入，不是属性 PUT；本工具不擅自 `ZoomExtents` 或改墙，且在没有进程/版本依据的图上不自动启用。
+- 复制回写只针对普通门窗、普通平行直墙的实测案例。整面带洞墙复制请把墙及附属门窗一次选入 `COPY`；单独复制墙再变换曾观察到门窗随副本移动，这类情况需要回到源图验证。弧墙、异形门窗、存盘重开、大图/非均匀场景均未覆盖。
+- 轴网先尝试天正原生点路径，单轴输入不追加回车；批量给首末点后以空字符串结束排除选择。**本机 T20 实测原生批量路径失败**，因此 `create_custom_axis_grid` 默认 `plain_fallback=True`：仅对失败方向在独立层画普通 TEXT/CIRCLE/LINE，并逐个回读图层、文本和最终计数。此时 `ok=true` 表示兼容标注已验证，`native_ok=false`、`verified_by="plain_compat"`、`annotation_native_ok_count=0`；不是 `TDbAxisLabelSet` / `TDbDimension2`，也不是原生天正轴号。`plain_fallback=False` 可只走原生路径；独立 `annotate_axis_span` / `annotate_single_axis` 仍是原生路径。少于两轴的方向跳过并保留已建轴线，整体 `ok=false`、`partial=true`。
+- 车位编号目前只按新增 `TDbText`/`TCH_TEXT` 数量验收；本机看到编号文字实体，但未读取实际字符串或断言从 A001 开始。编号内容、起始序号、选区边界靠工具输入和调用后人工核对。
+
+**离线验证范围：** `python/tests/test_t30_feedback.py` 用假 COM / 假命令端口检查属性名与读写方式、单位换算、门窗宽度边界、整组复制请求顺序、回退、轴网输入与失败状态、兼容标注逐项回读、车位参数顺序，以及静默 PostCommand 的重试边界。本机真实 CAD 暴露并促使修复了以下缺陷：raw COM GET 标志错误、DOTE 实际类型 `AcDbLine` 与假件不一致、瞬态 `doc.Name` 读取失败抹掉已完成结果、T20 命令名不同以及 `PostCommand` 被吞。旧组合上的“不可能”结论现收窄为“旧环境在该接口被报告前未找到纯属性路径”；历史记录保留在下方和[未实现功能](未实现功能.md)。
+
+### 本机实测：T20 V10.0 + AutoCAD 2022
+
+2026-12-18 在一台实际运行 **T20天正建筑软件 V10.0 For Autodesk AutoCAD 2022** 的机器上独立测试；不是贡献者的 T30 + AutoCAD 2024，也不是旧 V2.0 + AutoCAD 2022 基线。
+
+以下均在可丢弃的独立临时图上完成，直接调用本仓库 Python 函数并经 `acad_conn._com` 进入真实 AutoCAD 进程；**没有经过 MCP 协议层，也未保存重开验证**。测试进程和临时图在交付前清理，保留下面的数值、[完整报告](docs/实测报告-T20V10-AutoCAD2022.md)和轴网[结果 JSON](docs/evidence/t20-axis-compat-result.json)。
+
+**直墙宽度（仓库 `get_wall_width` / `set_wall_width`，pywin32/COM）。** 在 `TGWALL` 建出、句柄 `FC` 的居中直墙上：
+
+- 动态名称解析得到 `LeftWidth` / `RightWidth` / `TotalWidth` 的 DISPID `2` / `3` / `31`。首次读取报“找不到成员”，定位为 `raw_com.py` 把 `DISPATCH_PROPERTYGET` 错写为 `1`；改为 `2` 后回读 `120 / 120 / 240`，包围盒 Y 为 ±120，`TCH_WALL` 查询仅 1 个实体。
+- `set_wall_width('FC', 220)` 返回 `ok=true, verified=true, changed=true`，依次写入并回读 `LeftWidth=110`、`RightWidth=110`，Regen 后总宽 220；查询显示同一 `TDbWall`，包围盒 Y 缩为 ±110，实体总数仍 1。
+- 执行一次 `_.U` 后重新读取：宽度 `120 / 120 / 240`，包围盒 Y 恢复 ±120，实体仍 1。这验证成功撤销；任意异常/超时下的自动回滚、偏心或弧墙、`TWallThick_C` 命令回退及存盘重开未在本机实测。
+- 更早的进程内 AutoLISP 探针（句柄 `2CE`）独立读到 `120/120/240 → 100/120/220 → 100/100/200`，Regen 稳定，一次撤销恢复；脚本见 [T20 直墙宽度探针](repro/t20_wall_width_probe.lsp)。
+
+**复制门窗后的宽度与开洞（`clone_from_template` / `refresh_opening_width`，pywin32/COM）。** 在临时图里用真实 `MC` 流程建 1120×2100 原生门，源对象句柄 `173`、类型 `TDbOpening`、图层 `WINDOW`：
+
+- 源墙 `FC` 的 `HoleArea=2.35`。`clone_from_template('173', ...)` 创建副本 `174`，`opening_refresh.verified=1`、`failed=0`、`unavailable=0`，副本 Width 回读 1120，宿主墙洞面积自动变为 `4.70`。
+- 为单独验证刷新而非拷贝本身，测试探针用裸 `Copy` 创建另一份门 `175`，宽度仍为 1120，但宿主墙 `HoleArea` 保持 `4.70`。随后调用 `refresh_opening_width('175')` 返回 `ok=true, verified=true, mutated=true`，Width 回读 1120，宿主墙洞面积变为 `7.06`。这把 Width 同值 PUT 与实际开洞刷新联系起来；自动回写工具的 `verified` 本身仍只核对 Width。
+- 本机实测的是普通直墙/原生门及 `clone_from_template` 的自动刷新；未实测 `build_plan` 全流程、窗/异形门窗、偏心或弧墙、删副本恢复、失败回滚及存盘重开。
+
+**自定义轴网与兼容标注（`create_custom_axis_grid`，pywin32/COM/命令行）。**
+
+- 请求 `x_spacings=[6000,6000,6000]`、`y_spacings=[5000,5000,5000]`、`origin=(0,0)`：8 条 `DOTE` LINE 全部创建，逐条图层回读通过，图层计数 `0 → 8`。首个版本曾因标注后读取瞬态 `doc.Name` 被 COM 拒绝而把已完成轴网报告为失败；现改为安全读取并加回归测试。
+- 原生批量标注两方向均 `ok=false, success=false`；AutoCAD 历史明确记录 `TAxisDim2p → 请选择起始轴线 → 请选择终止轴线 → 选择无效, 重新选择!`。因此 `native_ok=false`、`annotation_native_ok_count=0`，没有 `TDbAxisLabelSet` / `TDbDimension2` 产出。
+- 默认兼容回退随后两方向均 `ok=true, verified=true`。每个方向新增 `TEXT × 7`、`CIRCLE × 4`、`LINE × 4`，均位于 `T20-AXIS-COMPAT` 层，最终合计 `TEXT 14 / CIRCLE 8 / LINE 8`；逐项回读文本为纵向 `1,2,3,4,6000,6000,6000`、横向 `A,B,C,D,5000,5000,5000`。整体 `ok=true`，回退成功数 2。截图中可见完整红色轴网、圆圈轴号与尺寸间距；证据见[截图](docs/evidence/t20-axis-compat.png)和[回读 JSON](docs/evidence/t20-axis-compat-result.json)。
+- 这是**普通 AutoCAD 对象的兼容标注**，用于让 AI 自建轴网也有可读的轴号与间距；不冒充天正原生标注，不改写 `DOTE` 原生语义。未测试独立 `annotate_axis_span` / `annotate_single_axis` 在 T20 成功、其他构建、样式/比例适配、大图或存盘重开。
+
+**车位新建与编号（`create_parking_spaces` / `number_parking_spaces`，pywin32/COM/命令行）。**
+
+- `parking.create_parking_spaces([0,0], [30000,0])` 返回 `ok=true`：模型空间 `0 → 24`，新增 `POLYLINE × 12`、`BLOCKREFERENCE × 12`，耗时 `2.02 s`。
+- `_.ZOOM _E` 后，`number_parking_spaces([-100,-100], [29000,5400], [15000,-1000])` 返回 `ok=true, success=true`，实际命令为 **`TParkingNumber`**（T20 未注册 `_C` 变体）；新增 `TDBTEXT × 12`，模型空间 `24 → 36`，耗时 `2.48 s`。只读查询独立读到 `PKNG-SIGN` 层 12 个 `TDbText`，句柄 `132`–`13D`，但未提取文字内容，故不断言编号从 A001 开始或逐一正确。
+- 此前同一路径遇到首轮 `PostCommand` 未执行（模型无变化、`dispatch_accepted=false`）；重新 `getcname` 探测并以新 COM 调用重发后第二轮成功。`parking.number_parking_spaces` 显式启用 `retry_unaccepted=True`，最多三轮，其他命令默认不重试。`_C` 变体、其他规格、编号内容、不同选区、存盘重开、大图及打印未实测。
 
 ## Verified capabilities
 
-Measured end-to-end on **T30天正建筑 V2.0 (Build250811)** + **AutoCAD 2022 (`24.1s`)**.
+Historical baseline, measured end-to-end on **T30天正建筑 V2.0 (Build250811)** + **AutoCAD 2022 (`24.1s`)** before the new feedback.
 Every row below was confirmed by an actual entity-count increase in a live drawing.
 
 | Capability | Command | Verified object | Status |
@@ -55,7 +109,7 @@ Every row below was confirmed by an actual entity-count increase in a live drawi
 | Capability | Why not |
 |---|---|
 | 轴网 `HZZW`（仅“PC2T20”分支时） | 同一命令会走两条分支：`请选择插入点`（可自动）或 `PC2T20 选择需要转化的图元`（要求选取图元，坐标无效）。分支由天正轴网数据状态决定，命令行无法选择 |
-| 改墙厚 `TWallThick` | **Platform-proven impossible over pure COM** (2026-12-03). Driving it with a guessed input sequence erased all four walls (4 → 0). `TDbWall` exposes no width/thickness property. `ScaleEntity` is uniform, so it changes length and thickness together. `TransformBy` with a non-uniform matrix is refused by AutoCAD itself with **"不能按非统一比例缩放"** (reproduced on a plain `AcDbLine` too, so it is an AutoCAD limit, not a Tianzheng one). Template cloning only reproduces thicknesses that already exist. Change thickness in 天正设置 → 墙体 |
+| 改墙厚（旧组合的几何绕行） | V2.0 Build250811 + AutoCAD 2022 上猜测命令输入曾把 4 面墙删到 0；`ScaleEntity` 同时改长度，非均匀 `TransformBy` 被拒。这些失败不再用来否定其他版本的显式宽度属性，见上方兼容性更新 |
 | 图层管理器 `TCGL` | Pure UI command; creates no entity, so it cannot be verified by count |
 
 ---
@@ -147,19 +201,20 @@ like a drafter would.
 Measured 8/8: 7 walls (4 exterior segments + the interior wall splitting them),
 2 rooms, 2 openings.
 
-## 插入门窗为什么要点鼠标
+## 插入门窗：旧环境为何要点鼠标，以及新的复制回写路径
 
-天正门窗只有在 `MC` 命令里**用鼠标点选插入到墙上**时，才会与墙建立宿主关系并自动
-开洞。这四条路都实测过、都不成立：
+**2026-12-18 更新：** 贡献者在 T30 V1.0 Build241231 + AutoCAD 2024 上发现，`IComOpening.Width` 可读可写；新副本用同一个 Width PUT 回写并 Regen 后，目标墙确实新增洞口。这取代了“复制后墙永远不开洞”的旧结论，详见上方兼容性更新。下面是旧环境 V2.0 + AutoCAD 2022 的历史观察，仍可用来说明为什么早期实现选择半自动，而不再是新版功能的禁用理由。
+
+在旧环境的当时验证中，下面四条路未得到可开洞的副本：
 
 | 尝试 | 结果 |
 |---|---|
-| COM 复制已有门窗（模板克隆） | 外观正确，**墙不开洞**（墙段数始终为 1） |
-| 把复制出的门窗 `Move` 到墙轴心线 | 图形对齐，墙仍是实心 |
+| COM 复制已有门窗（模板克隆，未回写 Width） | 外观正确，**墙仍为 0 洞** |
+| 把复制出的门窗 `Move` 到墙轴心线（未回写 Width） | 图形对齐，墙仍是实心 |
 | `TValidOp`（门窗检查） | 无效，输入 `ALL` 后触发 `PLAY` |
 | 调 `tch_kernal.arx` 的 `insertIntoWall` | 进程外加载失败；符号非标准导出 |
 
-根因是 `MC` 的插入点**只接受鼠标点选**，给坐标会被当成命令报"未知命令"。
+旧测试中给 `MC` 坐标被当成命令报“未知命令”；现在已有“复制现有普通门窗 + Width 回写”的替代路径。下面的人工 MC 流程保留给缺模板、需要新造型或自动刷新未通过校验的场景。
 
 所以做成了半自动：`插入门窗助手` 算好每个插入点（落在**墙轴心线**上），在
 `AUX-OPENING` 图层画**可捕捉锚点**（短线的中点 + POINT 节点），用户开 MID/节点
@@ -185,7 +240,7 @@ consider driving this plugin from an AI tool with GUI control.
 
 ### 给 DSH 用户的提示语（初次使用 / 想更顺手时）
 
-插件里这几条命令**必须在图形里用鼠标点中对象**，纯文本宿主点不动：
+**2026-12-18 范围收窄：** 车位编号、单轴标注（`TAxisDimp`）和自定义轴网批量标注（`TAxisDim2p`）已有新接入的无鼠标专用工具；它们与通用 `run_command` 的历史限制应分开看。下列是通用命令/尚无已验证无鼠标路径的场景，不能因此推断其他天正版本也无法编程：
 半径标注 `TDimRad`、直径标注 `TDimDia`、面积统计 `TCountArea`、填充面积
 `THatchArea`、文字加框 `TTextAddFrame`、车位编号 `TParkingNumber`、
 房间排序 `TSortSpace`、墙体分段 `TPartwall`、单轴标注 `TSingleAxisDim`、
@@ -195,11 +250,10 @@ consider driving this plugin from an AI tool with GUI control.
 纯文本宿主跑选择类命令时也会随结果一起带回）。宿主应在**第一次会话**、以及
 **第一次遇到选择类命令点不动**时，把这句话转述给用户，之后不要反复重复：
 
-> 温馨提示：这个插件有几类命令（半径/直径标注、面积统计、填充面积、文字加框、
-> 车位编号、房间排序、墙体分段、单轴标注、轴网标注）必须先在图里用鼠标点中对象，
-> 纯文本/终端型 AI 点不了，会停在“选择对象”。如果你想要更顺手的操作、并用上这些功能，
-> 建议改用**具备桌面 GUI 控制能力的 AI 工具**（例如豆包 PC 客户端）来驱动本插件：
-> 它能截图定位、自己算屏幕坐标、真的把鼠标点下去，功能更全、体验更顺。
+> 提示：用通用 run_command 跑半径/直径标注、面积统计、填充面积、文字加框、房间排序、
+> 墙体分段等选择类命令时，可能仍会停在“选择对象”，此时需要图形界面点选。
+> 车位编号、单轴标注、自定义轴网已有专用无鼠标工具，优先用它们；兼容性按天正版本和实例探测。
+> 如果想让更多选择类命令更顺手，可由具备桌面 GUI 控制能力的宿主接管点选。
 
 用户追问“那我具体该怎么操作”时，把下面这段（`user_steps_zh`）原样给他：
 
@@ -818,6 +872,8 @@ e.g. `SSFJ`(搜索房间) `MCB`(门窗表) `CRTK`(插入图框) `BGBZ`(标高) `
 
 ### 30. Copied doors/windows never open the wall
 
+> **后续更新（2026-12-18）：** 此标题仅描述旧环境在未回写 Width 时的观察。T30 V1.0 Build241231 + AutoCAD 2024 的贡献者报告显示，副本 `Width` 同值 PUT 后 Regen 可恢复目标墙洞口；当前插件已接入。旧记录保留如下。
+
 `Copy()` on a `TDbOpening` reproduces the graphics but not the host relationship
 to its wall, so the wall stays solid. Moving the copy onto the wall axis does not
 help, and `TValidOp` cannot rebuild the link either — only a real `MC` pick does.
@@ -829,6 +885,8 @@ could not pick them. Snapping needs geometry with a real vertex: use a short lin
 whose **midpoint** is the target (MID snap) and a `POINT` entity (NOD snap).
 
 ### 32. `ScaleEntity` does not change an opening's width
+
+> **后续更新（2026-12-18）：** 旧环境下无法用旧接口读回宽度，因此插件当时用登记模板。贡献者在新版报告 `IComOpening.Width` 可直接 GET/PUT（1500×1500 窗回写后目标墙 2.25 m²）。自动复制路径优先读回显式 Width；无该属性时仍不猜几何，保留登记模板的旧回退。以下旧测量记录不删除，也不外推到新版。
 
 Scaling a `TDbOpening` only affects its height; the width is an internal
 Tianzheng parameter. Different widths therefore need different MC templates.
