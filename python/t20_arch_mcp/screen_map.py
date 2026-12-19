@@ -212,4 +212,3 @@ def inside_view(state: dict[str, Any], point: tuple[int, int]) -> bool:
     )
 
 
-
